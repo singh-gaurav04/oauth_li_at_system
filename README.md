@@ -1,97 +1,222 @@
-# LinkedIn OAuth — React single page
+# LinkedIn OAuth + li_at Session Connector
 
-Minimal demo: one React page for LinkedIn OpenID Connect sign-in, plus a small Express API to exchange the authorization code (client secret stays on the server).
+1. signs in with LinkedIn (OIDC),
+2. fetches LinkedIn session cookie `li_at` and `user_agent` using Playwright,
+3. calls Sharkdom `authenticate/cookie` API automatically.
 
 ## Setup
 
 1. Create an app at [LinkedIn Developers](https://www.linkedin.com/developers/apps).
 2. Enable **Sign In with LinkedIn using OpenID Connect**.
-3. Add redirect URL: `http://localhost:5173`
-4. Copy `.env.example` to `.env` and fill in values:
+3. Add this redirect URL in LinkedIn Auth settings (must match exactly):
+  - `http://localhost:5173`
+4. Copy `.env.example` to `.env` and fill values:
 
 ```env
-LINKEDIN_CLIENT_ID=...
-LINKEDIN_CLIENT_SECRET=...
+VITE_LINKEDIN_CLIENT_ID=your_client_id
+LINKEDIN_CLIENT_ID=your_client_id
+LINKEDIN_CLIENT_SECRET=your_client_secret
 LINKEDIN_REDIRECT_URI=http://localhost:5173
-VITE_LINKEDIN_CLIENT_ID=...          # same as LINKEDIN_CLIENT_ID
+LINKEDIN_BROWSER_REDIRECT_URI=http://localhost:5173
 VITE_LINKEDIN_REDIRECT_URI=http://localhost:5173
+VITE_LINKEDIN_BROWSER_REDIRECT_URI=http://localhost:5173
 PORT=3001
+SHARKDOM_API_BASE=https://sharkdom-dweep-agent-g8hhhrhhcghjdmb9.canadacentral-01.azurewebsites.net
+LINKEDIN_COUNTRY=US
 ```
 
-5. Install and run:
+1. Install and run:
 
 ```bash
 npm install
+npx playwright install chromium
 npm run dev
 ```
 
-Open http://localhost:5173 and click **Sign in with LinkedIn**.
+Open `http://localhost:5173` and click **Sign in with LinkedIn**.
 
-## What result OAuth provides
+## How we fetch `li_at` token
 
-After a successful sign-in, the app shows two parts:
+`li_at` is not returned by OAuth token endpoints. It is a browser session cookie, so we fetch it from a real browser context:
 
-### 1. Token response (`POST https://www.linkedin.com/oauth/v2/accessToken`)
+1. Frontend calls `POST /api/linkedin/browser-auth`.
+2. Backend launches Playwright persistent Chromium (`.linkedin-session`).
+3. Browser opens LinkedIn OAuth URL.
+4. After successful redirect, backend exchanges authorization code for access token.
+5. In the same browser context, backend reads cookies from `linkedin.com` and extracts:
+  - `li_at`
+  - `user_agent` (via `navigator.userAgent`)
+6. Backend returns `{ token, user, li_at }` and then calls Sharkdom cookie auth.
 
-| Field | Description |
-|-------|-------------|
-| `access_token` | Bearer token for LinkedIn APIs (e.g. userinfo) |
-| `expires_in` | Lifetime in seconds (~60 days) |
-| `scope` | Granted scopes, e.g. `"openid profile email"` |
-| `token_type` | Usually `"Bearer"` |
-| `id_token` | JWT with OpenID claims (sub, name, email, picture, etc.) |
+Relevant files:
 
-Example:
+- `server/browser_auth.js` (OAuth + cookie capture in same browser session)
+- `server/fetch_li_at.js` (cookie extraction helper)
+- `server/authenticate_cookie.js` (Sharkdom API call)
+- `server/index.js` (API routes)
 
-```json
-{
-  "access_token": "AQV...",
-  "expires_in": 5183999,
-  "scope": "openid profile email",
-  "token_type": "Bearer",
-  "id_token": "eyJhbGciOiJSUzI1NiIs..."
-}
-```
+## API called after li_at fetch
 
-### 2. User profile (`GET https://api.linkedin.com/v2/userinfo`)
+After `li_at` and `user_agent` are available, backend calls:
 
-| Field | Description |
-|-------|-------------|
-| `sub` | Stable LinkedIn member ID (use as primary key) |
-| `name` | Full display name |
-| `given_name` | First name |
-| `family_name` | Last name |
-| `email` | Email (if scope `email` granted) |
-| `email_verified` | Whether email is verified |
-| `picture` | Profile photo URL |
-| `locale` | Locale string |
+`POST {SHARKDOM_API_BASE}/api/v1/auth/authenticate/cookie`
 
-Example:
+Payload:
 
 ```json
 {
-  "sub": "abc123",
-  "name": "Jane Doe",
-  "given_name": "Jane",
-  "family_name": "Doe",
-  "email": "jane@example.com",
-  "email_verified": true,
-  "picture": "https://media.licdn.com/...",
-  "locale": "en-US"
+  "li_at": "...",
+  "user_agent": "...",
+  "country": "US"
 }
 ```
 
-The UI displays the combined `{ token, user }` JSON after login.
+## Request and response samples
 
-## Flow
+### 1) Browser auth API
 
+Endpoint:
+
+`POST http://localhost:3001/api/linkedin/browser-auth`
+
+Request body (input):
+
+```json
+{
+  "redirect_uri": "http://localhost:5173",
+  "scopes": "openid profile email",
+  "country": "US"
+}
 ```
-User → LinkedIn authorize → redirect with ?code=...&state=...
-     → React reads code → POST /api/linkedin/exchange
-     → Server exchanges code → fetches userinfo → returns JSON
+
+Response body (success output):
+
+```json
+{
+  "token": {
+    "access_token": "AQV...",
+    "expires_in": 5183999,
+    "scope": "email,openid,profile",
+    "token_type": "Bearer",
+    "id_token": "eyJ..."
+  },
+  "user": {
+    "sub": "abc123",
+    "name": "Jane Doe",
+    "given_name": "Jane",
+    "family_name": "Doe",
+    "email": "jane@example.com",
+    "email_verified": true,
+    "picture": "https://media.licdn.com/...",
+    "locale": "en-US"
+  },
+  "li_at": {
+    "li_at": "AQEDAR...",
+    "user_agent": "Mozilla/5.0 (...)",
+    "expires": 1735689600,
+    "domain": ".www.linkedin.com",
+    "httpOnly": true,
+    "secure": true
+  },
+  "cookieAuth": {
+    "status": "ok"
+  }
+}
 ```
+
+Response body (error output):
+
+```json
+{
+  "error": "Browser authentication failed",
+  "message": "The redirect_uri does not match the registered value"
+}
+```
+
+### 2) Cookie auth API (manual call)
+
+Endpoint:
+
+`POST http://localhost:3001/api/linkedin/authenticate-cookie`
+
+Request body (input):
+
+```json
+{
+  "li_at": "AQEDAR...",
+  "user_agent": "Mozilla/5.0 (...)",
+  "country": "US"
+}
+```
+
+Response body (success output):
+
+```json
+{
+  "status": "ok",
+  "message": "LinkedIn cookie connected"
+}
+```
+
+Response body (error output):
+
+```json
+{
+  "error": "Cookie authentication failed",
+  "message": "Invalid LinkedIn session"
+}
+```
+
+### 3) Disconnect API
+
+Endpoint:
+
+`POST http://localhost:3001/api/linkedin/disconnect`
+
+Request body (input):
+
+```json
+{
+  "reset_sharkdom": true
+}
+```
+
+Response body (success output):
+
+```json
+{
+  "message": "Session cleared. You can sign in again with OAuth.",
+  "browserSession": {
+    "cleared": true,
+    "path": "C:\\DEVELOPMENT\\test\\oauth\\.linkedin-session"
+  },
+  "sharkdomReset": {
+    "status": "ok"
+  },
+  "sharkdomResetError": null
+}
+```
+
+## Response shown in UI
+
+The success screen shows combined response data:
+
+- `token` (`access_token`, `id_token`, `expires_in`, `scope`)
+- `user` (from LinkedIn `userinfo` or `id_token` fallback)
+- `li_at` (`li_at`, `user_agent`, cookie metadata)
+- `cookieAuth` (Sharkdom response) or `cookieAuthError`
+
+## Reconnect / clear session
+
+Use **Disconnect & reconnect** button in UI. It:
+
+- deletes Playwright session folder (`.linkedin-session`),
+- clears local auth view/state,
+- calls Sharkdom `POST /dweep/reset` (best effort).
 
 ## Notes
 
-- Scopes: `openid profile email` (current OIDC product; legacy `r_liteprofile` is deprecated).
-- Never put `LINKEDIN_CLIENT_SECRET` in the React app; only `VITE_*` client id and redirect URI belong in the frontend.
+- Scope should be `openid profile email`.
+- `redirect_uri` must exactly match LinkedIn app settings (`localhost` vs `127.0.0.1`, trailing slash, and port all matter).
+- Never expose `LINKEDIN_CLIENT_SECRET` in frontend code.
+
